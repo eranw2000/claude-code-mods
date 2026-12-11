@@ -1,12 +1,13 @@
 {
   "name": "claude-code-mods",
-  "description": "Live side panes for Claude Code: helper agents, shell commands, Codex runs, your prompts with Claude's answers, the files a session touches, your account's usage limits, and a box that answers questions about the chat or does work for you",
+  "description": "Live side panes for Claude Code: helper agents, shell commands, Codex runs, your prompts with Claude's answers, the files a session touches, your account's usage limits, a box that answers questions about the chat or does work for you, and a viewer that shows the files Claude names, rendered",
   "owner": { "name": "eranw2000" },
   "plugins": [
     { "name": "agents-panel", "source": "./agents-panel" },
     { "name": "files-panel", "source": "./files-panel" },
     { "name": "thread-panel", "source": "./thread-panel" },
     { "name": "usage-panel", "source": "./usage-panel" },
-    { "name": "ask-act-panel", "source": "./ask-act-panel" }
+    { "name": "ask-act-panel", "source": "./ask-act-panel" },
+    { "name": "file-viewer", "source": "./file-viewer" }
   ]
 }

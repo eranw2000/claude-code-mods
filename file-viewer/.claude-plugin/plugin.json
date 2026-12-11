@@ -1,0 +1,14 @@
+{
+  "name": "file-viewer",
+  "version": "0.3.2",
+  "description": "Click an .html, .md, .py, .sh, .json or .ts file link in a reply (or select any file name) and read it in a Viewer pane: pages rendered, code coloured",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "showPane": {
+      "type": "boolean",
+      "title": "Open file links in the Viewer pane",
+      "description": "On: a plain click on an .html, .md, .py, .sh, .json or .ts file link in a reply opens the file rendered in the Viewer pane. Off: links open the way Claude Code opens them.",
+      "default": true
+    }
+  }
+}

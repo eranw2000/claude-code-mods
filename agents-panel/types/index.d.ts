@@ -41,66 +41,6 @@ export type AgentCard = Activity & {
   prompt: string
   // The helper's own task list, when it keeps one; empty when it does not.
   plan: PlanStep[]
-  // Set on a card that is a Codex run (codex_delegate.py) rather than a helper.
-  codex?: CodexRun
-}
-
-// A Codex run the session started through codex_delegate.py, read from its
-// command's flags and then from the files the run writes.
-export type CodexRun = {
-  // Its --label as the runner writes it into the run folder's name (default
-  // "delegation"); '' when the command builds it from something unknown.
-  label: string
-  // Its --out, with the command's own variables filled in; '' when unknown.
-  out: string
-  // Its time limit (--timeout, else the runner's 1800 seconds), in ms.
-  limitMs: number
-  // Request fields the command names literally ('' when not, or not known):
-  // they pick its run folder out of others of the same label.
-  requestId: string
-  base: string
-  head: string
-  // Its --job-type until the run's request says ('review', 'plan', 'legacy').
-  jobType: string
-  // The repository its request names (repo_id, e.g. github.com/o/r); '' until read.
-  repoId: string
-  // True when its --profile has a fallback that can run it a second time (or
-  // the profile is not known).
-  hasFallback: boolean
-  // True once the card follows that fallback's own run folder.
-  isFallback: boolean
-  // 'main', or the id of the helper that started it.
-  owner: string
-  // True when the background command ends with its helper's final answer.
-  endsWithOwner: boolean
-  // The background task's id, once the call answered with one.
-  taskId: string
-  // The runner's exit code once it ended; else -1.
-  exitCode: number
-  // The run folder (<dir of out>/.codex-runs/<run id>), its stamp and the
-  // request id it holds, once found.
-  runDir: string
-  runAt: number
-  runRequestId: string
-  // The Codex process and its session log, once found.
-  pid: number
-  rollout: string
-  // The model's context window, from its log; 0 until read.
-  window: number
-  // When the run's files were last read.
-  readAt: number
-  // When its receipt was first seen saying it ended (0 until then), and what
-  // it said: the exit code (-1 when none) and the terminal status.
-  endSeenAt: number
-  endCode: number
-  endStatus: string
-  // How long past runs like it took (the median: same repository, else same
-  // label, else same job type), and how many there were; 0 when fewer than
-  // three, and the card counts to its limit instead.
-  expectedMs: number
-  history: number
-  // Where its limit is counted from: the call, or a fallback's own start.
-  deadlineFrom: number
 }
 
 // One step of a helper's task list (TodoWrite, or TaskCreate and TaskUpdate).

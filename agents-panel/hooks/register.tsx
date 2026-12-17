@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentStatus, EngineInterface, Register, ToolCallInput, ToolCallResult } from 'claude-code'
 
-import type { Activity, AgentCard, ChecklistStep, CodexRun, MainRow, PlanStep, ShellRow } from '../types'
+import type { Activity, AgentCard, ChecklistStep, MainRow, PlanStep, ShellRow } from '../types'
 
 const PANE = 'agents-panel'
 // The main session's own task list, its own tab right after Agents.
@@ -398,16 +398,6 @@ function progressOf(c: AgentCard, all: AgentCard[], t: number): { share: number;
   }
   const s = shareOf(c, all, t)
   const pct = Math.round(100 * s.share)
-  const run = c.codex
-  if (run) {
-    // Past its usual time a Codex run still has its limit, which is real.
-    if (s.isLong) {
-      const toLimit = deadlineOf(c) - t
-      return { share: s.share, label: `≈${pct}% · running long · ${toLimit > 0 ? `limit in ${left(toLimit)}` : 'past its limit'}` }
-    }
-    const isUsual = run.expectedMs > 0 && run.expectedMs <= deadlineOf(c) - c.startedAt
-    return { share: s.share, label: `≈${pct}% · ≈${left(s.leftMs)} left (${isUsual ? `usual ${span(run.expectedMs)}` : 'to its limit'})` }
-  }
   return { share: s.share, label: `≈${pct}% · ${s.isLong ? 'running long' : `≈${left(s.leftMs)} left`} (estimate)` }
 }
 
@@ -514,16 +504,6 @@ const HATS: Record<string, string[]> = {
     '...........N',
     '...........N',
   ],
-  codex: [ // a cap, and reading glasses around the eyes
-    '............',
-    '....HHHH....',
-    '...HHHHHH...',
-    '..HHHHHHHH..',
-    '.AAAAAAAAAA.',
-    '..KKK..KKK..',
-    '..K.KKKK.K..',
-    '..KKK..KKK..',
-  ],
   bare: [],
 }
 
@@ -559,7 +539,6 @@ const HAT_RULES: HatRule[] = [
   { match: isType('deploy-guard', 'pr-validator'), role: 'inspector', color: '#a0522d' },
   { match: isType('claude-code-guide'), role: 'helper', color: '#3fb8c4' },
   { match: isType('statusline-setup', 'hookify:conversation-analyzer'), role: 'helper', color: '#5c9e6e' },
-  { match: isType('codex'), role: 'codex', color: '#2e9d8f' },
 ]
 
 function hatOf(type: string, description: string): Hat {
@@ -644,9 +623,6 @@ function median(xs: number[]): number | undefined {
 // Expected run time of a helper: the median of finished helpers of its type,
 // else of every finished helper this session, else five minutes.
 function expectedMs(card: AgentCard, all: AgentCard[]): number {
-  // A Codex run is expected to take as long as past runs like it took, else
-  // its own limit, and never past the moment its limit ends it.
-  if (card.codex) return Math.min(card.codex.expectedMs || Infinity, deadlineOf(card) - card.startedAt)
   const finished = all.filter(c => c.status === 'done' && c.endedAt > 0)
   const took = (cs: AgentCard[]) => cs.map(c => c.endedAt - c.startedAt)
   return median(took(finished.filter(c => c.type === card.type)))
@@ -808,17 +784,13 @@ function settled(row: ShellRow, result: ToolCallResult | undefined, at: number):
   return { ...row, status, exitCode, endedAt: at }
 }
 
-// A shell that keeps running opens the pane the way a helper does, so a Codex
-// review alone still shows: a background command, a monitor, or a Codex run
-// (python running the codex_delegate.py runner, or a raw `codex exec` in
-// command position). A quick foreground command does not, or the pane would
-// open on every ls; neither does the runner's `verify`, a grep for the file
-// or its test file.
-const CODEX_RUN = /\bpython[\d.]*\s+(?:-\S+\s+)*(?:\S*\/)?codex_delegate\.py(?!\s+verify\b)|(?:^|[;&|(]|\b(?:then|do|nohup|time)\s)\s*codex\s+exec\b/m
+// A shell that keeps running opens the pane the way a helper does: a background
+// command or a monitor. A quick foreground command does not, or the pane would
+// open on every ls.
 
 function opensPane(e: ToolCallInput): boolean {
   const a = e as unknown as Record<string, unknown>
-  return e.tool === 'Monitor' || a.run_in_background === true || CODEX_RUN.test(str(a.command))
+  return e.tool === 'Monitor' || a.run_in_background === true
 }
 
 async function startShell($: EngineInterface, id: string, e: ToolCallInput, at: number) {
@@ -851,806 +823,12 @@ async function endOwnedShells($: EngineInterface, owner: string, at: number) {
   ]))))
 }
 
-// ---- Codex runs ------------------------------------------------------------
-// A Bash call that runs codex_delegate.py is a Codex run, and gets a card of its
-// own instead of a shell row. The command is read for its flags only; its text
-// never reaches the pane. Everything else comes from the files the run writes:
-// <dir of --out>/.codex-runs/<run id>/receipt.json and child-process.json, and
-// the Codex session log the child keeps open.
-
-// codex_delegate.py's own limit when the call names none.
-const CODEX_DEFAULT_LIMIT_MS = 1800 * 1000
-// How often a running card's files are read again.
-const CODEX_READ_MS = 10_000
-// How much of the end of the session log is read for the latest token count.
-const CODEX_LOG_TAIL = 262_144
-// A run whose receipt says it ended gets this long for its end notice, then
-// ends from the receipt: a helper's run can end with nobody told.
-const CODEX_RECEIPT_GRACE_MS = 30_000
-// The runner stops Codex at its limit; a run not heard from by its limit plus
-// this has failed, and the card says so.
-const CODEX_OVER_LIMIT_MS = 60_000
-// Past its limit, a read of its files this long under way is not waited for.
-const CODEX_STUCK_READ_MS = 60_000
-// The profiles the runner runs once more on another model, after one of these
-// exits, in a run folder of its own. Both are empty when the runner has no
-// fallback.
-const CODEX_FALLBACK_PROFILES: string[] = []
-const CODEX_FALLBACK_EXITS: number[] = []
-// Past runs: finished receipts of the last 30 days, read again hourly. A usual
-// time needs at least three of them.
-const HISTORY_DAYS = 30
-const HISTORY_TTL_MS = 60 * 60_000
-const HISTORY_MIN = 3
-const HISTORY_MAX = 600
-// A run folder is named <UTC stamp>-<label>-<6 hex>.
-const RUN_DIR_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-(.+)-[0-9a-f]{6}$/
-// The runner's exit codes, in words (codex-delegation.md, "Exit codes", and the
-// EXIT_ constants in codex_delegate.py). Exit 0 is said by the job type.
-const CODEX_EXITS: Record<number, [AgentCard['status'], string]> = {
-  2: ['failed', 'no codex command on this machine'],
-  3: ['failed', 'no Codex login'],
-  4: ['failed', 'timed out'],
-  5: ['failed', 'Codex itself failed'],
-  6: ['failed', 'empty answer'],
-  7: ['failed', 'unsafe output path'],
-  8: ['failed', 'another run holds this output file'],
-  9: ['failed', 'the answer names other commits'],
-  10: ['failed', 'malformed answer'],
-  11: ['failed', 'the answer says it is incomplete'],
-  12: ['failed', 'the model provider refused it'],
-  13: ['failed', 'refused before it started'],
-  14: ['failed', 'the confined run was refused'],
-  15: ['stopped', 'Codex review is off (CODEX_REVIEW=off)'],
-  130: ['stopped', 'interrupted'],
-  143: ['stopped', 'interrupted'],
-}
-
-type CodexCall = {
-  label: string; out: string; cwd: string; repo: string; base: string; head: string
-  requestId: string; jobType: string; model: string; limitMs: number; hasFallback: boolean
-  vars: Record<string, string>
-}
-
-// A token of a shell command: a word, an operator that ends a simple command
-// (; & | && || ( ) and a newline), a redirection whose target is the next word,
-// or a redirection that is whole by itself (2>&1).
-type Token = { kind: 'word' | 'op' | 'redir' | 'fd'; text: string }
-
-// A shell command's tokens, split as the shell would: quotes, $( ... ) and
-// ` ... ` stay inside their word, a backslash-newline joins, and a comment and
-// a heredoc's body are dropped, so an apostrophe in either opens no quote.
-function shellTokens(command: string): Token[] {
-  const out: Token[] = []
-  const n = command.length
-  let cur = ''
-  let has = false
-  let i = 0
-  // Heredocs whose bodies start at the next newline; and one whose delimiter is the next word.
-  const bodies: Array<{ end: string; strip: boolean }> = []
-  let delimiter: { strip: boolean } | undefined
-  const push = () => {
-    if (has && delimiter) {
-      bodies.push({ end: cur, strip: delimiter.strip })
-      delimiter = undefined
-    } else if (has) {
-      out.push({ kind: 'word', text: cur })
-    }
-    cur = ''
-    has = false
-  }
-  // From a `$(` or a backtick at `from`, the index just past its close.
-  const closeOf = (from: number): number => {
-    if (command[from] === '`') {
-      let j = from + 1
-      while (j < n && command[j] !== '`') j += command[j] === '\\' ? 2 : 1
-      return Math.min(n, j + 1)
-    }
-    let depth = 0
-    let quote = ''
-    for (let j = from + 1; j < n; j++) {
-      const c = command[j]!
-      if (quote) {
-        if (c === quote) quote = ''
-        else if (c === '\\' && quote === '"') j++
-      } else if (c === "'" || c === '"') quote = c
-      else if (c === '\\') j++
-      else if (c === '(') depth++
-      else if (c === ')' && --depth === 0) return j + 1
-    }
-    return n
-  }
-  const opensSub = (j: number) => (command[j] === '$' && command[j + 1] === '(') || command[j] === '`'
-  while (i < n) {
-    const ch = command[i]!
-    if (ch === "'") {
-      const close = command.indexOf("'", i + 1)
-      const end = close < 0 ? n : close
-      cur += command.slice(i + 1, end)
-      has = true
-      i = end + 1
-    } else if (ch === '"') {
-      has = true
-      let j = i + 1
-      while (j < n && command[j] !== '"') {
-        if (command[j] === '\\' && j + 1 < n) {
-          cur += command[j + 1]
-          j += 2
-        } else if (opensSub(j)) {
-          const k = closeOf(j)
-          cur += command.slice(j, k)
-          j = k
-        } else {
-          cur += command[j]
-          j++
-        }
-      }
-      i = j + 1
-    } else if (opensSub(i)) {
-      const k = closeOf(i)
-      cur += command.slice(i, k)
-      has = true
-      i = k
-    } else if (ch === '\\') {
-      if (i + 1 < n && command[i + 1] !== '\n') {
-        cur += command[i + 1]
-        has = true
-      }
-      i += 2
-    } else if (ch === '#' && !has) {
-      while (i < n && command[i] !== '\n') i++
-    } else if (ch === '\n') {
-      push()
-      out.push({ kind: 'op', text: ';' })
-      i++
-      // Each heredoc opened on that line has its body here, up to its delimiter line.
-      for (const body of bodies) {
-        while (i < n) {
-          const eol = command.indexOf('\n', i)
-          const line = command.slice(i, eol < 0 ? n : eol)
-          i = eol < 0 ? n : eol + 1
-          if ((body.strip ? line.replace(/^\t+/, '') : line) === body.end) break
-        }
-      }
-      bodies.length = 0
-    } else if (ch === '<' || ch === '>' || (ch === '&' && command[i + 1] === '>')) {
-      // A number right before it is the file descriptor, not a word.
-      if (ch !== '&' && has && /^\d+$/.test(cur)) {
-        cur = ''
-        has = false
-      } else {
-        push()
-      }
-      if (command.startsWith('<<<', i)) {
-        out.push({ kind: 'redir', text: '<<<' })
-        i += 3
-      } else if (command.startsWith('<<', i)) {
-        const strip = command[i + 2] === '-'
-        delimiter = { strip }
-        i += strip ? 3 : 2
-      } else {
-        const op = command.slice(i).match(/^(&>>|&>|>>|>&|<&|>\||<>|>|<)/)?.[1] ?? ch
-        i += op.length
-        const fd = op.endsWith('&') ? command.slice(i).match(/^(\d+|-)/)?.[1] : undefined
-        if (fd !== undefined) {
-          i += fd.length
-          out.push({ kind: 'fd', text: op + fd })
-        } else {
-          out.push({ kind: 'redir', text: op })
-        }
-      }
-    } else if (/\s/.test(ch)) {
-      push()
-      i++
-    } else if (';&|()'.includes(ch)) {
-      push()
-      const two = command.slice(i, i + 2)
-      const op = ['&&', '||', ';;', '|&'].includes(two) ? two : ch
-      out.push({ kind: 'op', text: op })
-      i += op.length
-    } else {
-      cur += ch
-      has = true
-      i++
-    }
-  }
-  push()
-  return out
-}
-
-// A command's simple commands, each as its words, redirections left out.
-function statementsOf(command: string): string[][] {
-  const all: string[][] = [[]]
-  let isTarget = false
-  for (const tok of shellTokens(command)) {
-    if (tok.kind === 'op') all.push([])
-    else if (tok.kind === 'redir') isTarget = true
-    else if (tok.kind === 'word' && isTarget) isTarget = false
-    else if (tok.kind === 'word') all[all.length - 1]!.push(tok.text)
-  }
-  return all.filter(s => s.length > 0)
-}
-
-const ASSIGN_RE = /^([A-Za-z_]\w*)=([\s\S]*)$/
-const PYTHON_RE = /^python(\d+(\.\d+)*)?$/
-const RUNNER_RE = /(^|\/)codex_delegate\.py$/
-// Words a simple command may start with before its program.
-const LEADERS = new Set([
-  'do', 'then', 'else', 'elif', 'if', 'while', 'until', '{', '!', 'time', 'nohup', 'exec',
-  'command', 'builtin', 'export', 'local', 'readonly', 'declare',
-])
-// Python's own flags that may come before the script; -X and -W take a value.
-const PY_FLAGS = new Set(['-u', '-I', '-B', '-E', '-s', '-S', '-O', '-OO', '-q', '-b', '-bb', '-v', '-d', '-P', '-X', '-W'])
-
-// A value with the command's own variables filled in; an unknown one stays as written.
-function expandVars(raw: string, vars: Record<string, string>): string {
-  let v = raw
-  for (let pass = 0; pass < 3 && v.includes('$'); pass++) {
-    v = v.replace(/\$\{(\w+)\}|\$(\w+)/g, (all, a, b) => vars[a ?? b] ?? all)
-  }
-  return v
-}
-
-// The runner's own spelling of a label in a run folder's name (safe_label).
-function safeLabel(label: string): string {
-  return label.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'delegation'
-}
-
-// The flags of the first codex_delegate.py run in a command, or undefined when
-// it runs none. A run is the runner in command position, alone or after a
-// Python interpreter: a command that only names the file (cat, grep, git add,
-// a heredoc's text) is not one, and neither are its verify, --check and --help
-// forms. The command's own assignments and cd's are kept, to read its paths.
-function codexCallOf(command: string): CodexCall | undefined {
-  const vars: Record<string, string> = {}
-  let cwd = ''
-  for (const words of statementsOf(command)) {
-    let i = 0
-    let isEnv = false
-    while (i < words.length) {
-      const w = words[i]!
-      const m = w.match(ASSIGN_RE)
-      if (m) vars[m[1]!] = m[2]!
-      else if (w === 'env') isEnv = true
-      else if (!LEADERS.has(w) && !(isEnv && w.startsWith('-'))) break
-      i++
-    }
-    const prog = words[i]
-    if (prog === undefined) continue
-    if (prog === 'cd' || prog === 'pushd') {
-      const to = words[i + 1] ?? '~'
-      if (to !== '-') cwd = !cwd || /^[/~$]/.test(to) ? to : `${cwd}/${to}`
-      continue
-    }
-    let at = i
-    if (PYTHON_RE.test(baseName(prog))) {
-      at++
-      while (at < words.length && PY_FLAGS.has(words[at]!)) at += words[at] === '-X' || words[at] === '-W' ? 2 : 1
-    }
-    if (!RUNNER_RE.test(words[at] ?? '')) continue
-    const args = words.slice(at + 1)
-    if (args[0] === 'verify' || args.some(a => a === '--check' || a === '--help' || a === '-h')) continue
-    const flag = (name: string): string => {
-      for (let k = 0; k < args.length; k++) {
-        const a = args[k]!
-        if (a === name) return args[k + 1] ?? ''
-        if (a.startsWith(`${name}=`)) return a.slice(name.length + 1)
-      }
-      return ''
-    }
-    // A value the command builds from something unknown ($(uuidgen), an unset variable) is ''.
-    const known = (raw: string) => {
-      const v = expandVars(raw, vars)
-      return /[$`]/.test(v) ? '' : v
-    }
-    const label = flag('--label')
-    const seconds = Number(known(flag('--timeout')))
-    // A profile the command builds from something unknown may have a fallback
-    // when the runner has any: it keeps the longer time, since failing a live
-    // run is the worse mistake.
-    const profile = flag('--profile')
-    const hasFallback = profile !== '' && CODEX_FALLBACK_PROFILES.length > 0
-      && (known(profile) === '' || CODEX_FALLBACK_PROFILES.includes(known(profile)))
-    return {
-      label: label ? (known(label) && safeLabel(known(label))) : 'delegation',
-      out: flag('--out'),
-      cwd,
-      repo: known(flag('--repo')),
-      base: known(flag('--base')),
-      head: known(flag('--head')),
-      requestId: known(flag('--request-id')),
-      jobType: known(flag('--job-type')),
-      model: known(flag('--model')),
-      limitMs: seconds > 0 ? seconds * 1000 : CODEX_DEFAULT_LIMIT_MS,
-      hasFallback,
-      vars,
-    }
-  }
-  return undefined
-}
-
-const envCache = new Map<string, string>()
-
-// One environment variable of this machine, '' when unset.
-async function envOf($: EngineInterface, name: string): Promise<string> {
-  const known = envCache.get(name)
-  if (known !== undefined) return known
-  let value = ''
-  try {
-    const r = await $.process.run(['/usr/bin/printenv', name], { timeoutMs: 5_000 })
-    value = r.exitCode === 0 ? r.stdout.trim() : ''
-  } catch {}
-  envCache.set(name, value)
-  return value
-}
-
-// A path from the command, made absolute: its own variables first, then this
-// machine's environment, a leading ~, and a relative path against the
-// command's own cd (itself against the session's folder); '' when any part is
-// unknown.
-async function pathOf($: EngineInterface, raw: string, vars: Record<string, string>, cwd: string): Promise<string> {
-  let v = expandVars(raw, vars)
-  if (v.includes('`') || v.includes('$(')) return ''
-  for (const m of [...v.matchAll(/\$\{(\w+)\}|\$(\w+)/g)]) {
-    const value = await envOf($, m[1] ?? m[2] ?? '')
-    if (!value) return ''
-    v = v.replace(m[0], value)
-  }
-  if (v === '~' || v.startsWith('~/')) v = (await envOf($, 'HOME')) + v.slice(1)
-  if (v && !v.startsWith('/')) {
-    let base = cwd ? await pathOf($, cwd, vars, '') : ''
-    if (cwd && !base) return ''
-    if (!base) {
-      try {
-        base = await $.session.cwd()
-      } catch {
-        return ''
-      }
-    }
-    v = `${base}/${v}`
-  }
-  const parts: string[] = []
-  for (const p of v.split('/')) {
-    if (p === '..') parts.pop()
-    else if (p !== '' && p !== '.') parts.push(p)
-  }
-  return v ? `/${parts.join('/')}` : ''
-}
-
-// What a run works on, in a few words: the repository folder and, for a
-// review, base..head; never the command.
-function targetOf(repo: string, base: string, head: string): string {
-  const range = base && head ? `${base.slice(0, 7)}..${head.slice(0, 7)}` : ''
-  return [repo ? baseName(repo) : '', range].filter(Boolean).join(' ')
-}
-
-// What a running card says it is doing, and what it was asked, by job type.
-function verbOf(jobType: string): [string, string] {
-  if (jobType === 'review') return ['Reviewing', 'Reviews']
-  if (jobType === 'plan') return ['Planning for', 'Plans for']
-  return ['Working on', 'Works on']
-}
-
-function ended(code: number, jobType: string): [AgentCard['status'], string] {
-  if (code === 0) return ['done', jobType === 'review' || jobType === 'plan' ? `${jobType} finished` : 'finished']
-  return CODEX_EXITS[code] ?? ['failed', `exit ${code}`]
-}
-
-// A sha the command names agrees with the request's resolved one; a name
-// (main, HEAD) is not compared.
-function agrees(literal: string, sha: unknown): boolean {
-  return !/^[0-9a-f]{7,40}$/i.test(literal) || str(sha).toLowerCase().startsWith(literal.toLowerCase())
-}
-
-type Found = { dir: string; at: number; requestId: string }
-type Before = { dir: string; requestId: string; request: Record<string, unknown> }
-
-// What a request works on. Without --request-id the runner gives each attempt
-// a new id, so a fallback is known by these instead: the same brief (its hash)
-// in the same checkout, which another run of the same commits does not share.
-const WORK_FIELDS = ['job_type', 'repo_id', 'base_sha', 'head_sha', 'checkout', 'brief_sha256']
-const sameWork = (a: Record<string, unknown>, b: Record<string, unknown>) =>
-  WORK_FIELDS.every(k => str(a[k]) === str(b[k]))
-
-// The run folder a card's run writes: of its label, stamped no earlier than the
-// second the call started, not another card's, and agreeing with every request
-// field the command names literally (request id, base, head); the earliest
-// such, since a later one is a later run. With `after`, the folder a profile's
-// fallback made, stamped no earlier than the one it follows: the same request
-// id when the command names one, else the same work.
-async function findRunDir(
-  $: EngineInterface, run: CodexRun, from: number, taken: Set<string>, after?: Before,
-): Promise<Found | undefined> {
-  if (!run.out) return undefined
-  const dir = `${run.out.replace(/\/[^/]*$/, '') || '/'}/.codex-runs`
-  const floor = Math.floor(from / 1000) * 1000
-  const folders = (await $.fs.list(dir)).flatMap(e => {
-    const m = e.name.match(RUN_DIR_RE)
-    if (!m || e.kind !== 'dir' || (run.label && m[7] !== run.label)) return []
-    const at = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!)
-    return at < floor ? [] : [{ dir: `${dir}/${e.name}`, at }]
-  }).sort((a, b) => a.at - b.at || a.dir.localeCompare(b.dir))
-  for (const f of folders) {
-    if (taken.has(f.dir) || f.dir === after?.dir) continue
-    // request.json comes just before the started receipt; a run refused that
-    // early has only its receipt's bare request.
-    const request = await jsonAt($, `${f.dir}/request.json`)
-      ?? (await jsonAt($, `${f.dir}/receipt.json`))?.request as Record<string, unknown> | undefined
-    if (!request) continue
-    const requestId = str(request.request_id)
-    if (after) {
-      if (run.requestId ? requestId !== after.requestId : !sameWork(request, after.request)) continue
-    } else if ((run.requestId && requestId !== run.requestId) || !agrees(run.base, request.base_sha) || !agrees(run.head, request.head_sha)) {
-      continue
-    }
-    return { dir: f.dir, at: f.at, requestId }
-  }
-  return undefined
-}
-
-type PastRun = { path: string; label: string; job: string; repo: string; ms: number; finishedAt: number }
-// Each folder's succeeded runs, read once an hour and once at a time however
-// many ticks ask: the project folders, and each run's own runs folder once it
-// is known, so runs kept beside it count too.
-const pastByRoot = new Map<string, { at: number; runs: PastRun[] }>()
-const pastLoading = new Map<string, Promise<void>>()
-
-// Succeeded Codex runs that finished in the last HISTORY_DAYS days, newest
-// HISTORY_MAX of them, from the project folders' run folders and this run's own.
-async function pastRuns($: EngineInterface, t: number, runsDir: string): Promise<PastRun[]> {
-  const home = await envOf($, 'HOME')
-  const roots = [...new Set([home ? `${home}/.claude/projects` : '', runsDir].filter(Boolean))]
-  const byPath = new Map<string, PastRun>()
-  for (const root of roots) {
-    const cached = pastByRoot.get(root)
-    if (!cached || t - cached.at > HISTORY_TTL_MS) {
-      if (!pastLoading.has(root)) {
-        pastLoading.set(root, loadPast($, t, root).finally(() => pastLoading.delete(root)))
-      }
-      await pastLoading.get(root)
-    }
-    for (const run of pastByRoot.get(root)?.runs ?? []) byPath.set(run.path, run)
-  }
-  return [...byPath.values()]
-    .filter(r => t - r.finishedAt <= HISTORY_DAYS * 86_400_000)
-    .sort((a, b) => b.finishedAt - a.finishedAt)
-    .slice(0, HISTORY_MAX)
-}
-
-// One folder's succeeded runs. `find -mtime` only narrows the files read: a
-// receipt is written when its run ends, so the finish date is checked above.
-async function loadPast($: EngineInterface, t: number, root: string) {
-  const runs: PastRun[] = []
-  try {
-    const r = await $.process.run(
-      ['/usr/bin/find', root, '-maxdepth', '4', '-path', '*/.codex-runs/*/receipt.json', '-mtime', `-${HISTORY_DAYS + 1}`],
-      { timeoutMs: 20_000 },
-    )
-    const paths = [...new Set(r.stdout.split('\n').filter(Boolean).map(p => p.replace(/\/{2,}/g, '/')))]
-    for (const path of paths) {
-      const d = await jsonAt($, path)
-      if (!d || d.terminal_status !== 'succeeded') continue
-      const finishedAt = Date.parse(str(d.finished_utc))
-      const ms = finishedAt - Date.parse(str(d.started_utc))
-      const m = str(d.run_id).match(RUN_DIR_RE)
-      if (!(ms > 0) || !m) continue
-      const request = (d.request ?? {}) as Record<string, unknown>
-      runs.push({ path, label: m[7]!, job: str(request.job_type), repo: str(request.repo_id), ms, finishedAt })
-    }
-  } catch {}
-  pastByRoot.set(root, { at: t, runs })
-}
-
-// A run's usual time: the median of past runs of its repository and job type,
-// else of its label and job type, else of its job type; 0 with fewer than
-// HISTORY_MIN. It may be past the run's limit. Also how many runs that was.
-function typicalOf(runs: PastRun[], run: CodexRun, label: string): [number, number] {
-  const job = run.jobType
-  const groups = [
-    run.repoId ? runs.filter(r => r.repo === run.repoId && r.job === job) : [],
-    label ? runs.filter(r => r.label === label && r.job === job) : [],
-    runs.filter(r => r.job === job),
-  ]
-  for (const group of groups) {
-    const mid = group.length >= HISTORY_MIN ? median(group.map(r => r.ms)) : undefined
-    if (mid !== undefined) return [mid, group.length]
-  }
-  return [0, 0]
-}
-
-async function jsonAt($: EngineInterface, path: string): Promise<Record<string, unknown> | undefined> {
-  try {
-    const value = JSON.parse(String(await $.fs.read(path)))
-    return value && typeof value === 'object' ? value as Record<string, unknown> : undefined
-  } catch {
-    return undefined
-  }
-}
-
-const num = (v: unknown): number => typeof v === 'number' ? v : Number(String(v ?? '').replace(/,/g, '')) || 0
-
-// The latest token count in the Codex session log the process keeps open.
-async function logUsage($: EngineInterface, run: CodexRun): Promise<Partial<AgentCard> & { rollout: string; window: number } | undefined> {
-  let rollout = run.rollout
-  if (!rollout && run.pid > 0) {
-    const r = await $.process.run(['/usr/sbin/lsof', '-p', String(run.pid), '-Fn'], { timeoutMs: 5_000 })
-    rollout = r.stdout.split('\n').find(l => /^n.*\/rollout-[^/]*\.jsonl$/.test(l))?.slice(1) ?? ''
-  }
-  if (!rollout) return undefined
-  const r = await $.process.run(['/usr/bin/tail', '-c', String(CODEX_LOG_TAIL), rollout], { timeoutMs: 5_000 })
-  const line = r.stdout.split('\n').reverse().find(l => l.includes('"token_count"'))
-  if (!line) return { rollout, window: run.window }
-  try {
-    const info = JSON.parse(line).payload.info
-    const total = info.total_token_usage ?? {}
-    const last = info.last_token_usage ?? {}
-    return {
-      rollout,
-      window: num(info.model_context_window) || run.window,
-      tokens: num(total.total_tokens),
-      outTokens: num(total.output_tokens),
-      context: num(last.input_tokens) + num(last.output_tokens),
-    }
-  } catch {
-    return { rollout, window: run.window }
-  }
-}
-
-// A receipt value the runner had not learned yet reads "unknown" ("inherited"
-// for an effort left to Codex's own setting): the first value that says more.
-function firstKnown(...values: unknown[]): string {
-  return values.map(str).find(v => v !== '' && v !== 'unknown' && v !== 'inherited') ?? ''
-}
-
-const isOver = (receipt: Record<string, unknown> | undefined) =>
-  !!receipt && str(receipt.terminal_status) !== '' && receipt.terminal_status !== 'started'
-
-// Cards whose files are being read now, and when that read started: a slow
-// read is never started twice. A read asked for meanwhile (a run's end) is
-// noted and runs once the slow one is done, so what the end changed is read.
-const reading = new Map<string, number>()
-const readAgain = new Set<string>()
-
-// Reads a run's files and puts what they say on its card. Best effort: a file
-// not written yet, or unreadable, changes nothing.
-async function readCodex($: EngineInterface, id: string, at: number) {
-  if (reading.has(id)) {
-    readAgain.add(id)
-    return
-  }
-  reading.set(id, at)
-  try {
-    await readCodexFiles($, id, at)
-    while (readAgain.delete(id)) {
-      const now = await $.clock.now()
-      reading.set(id, now)
-      await readCodexFiles($, id, now)
-    }
-  } finally {
-    reading.delete(id)
-  }
-}
-
-async function readCodexFiles($: EngineInterface, id: string, at: number) {
-  const all = await read($, agents)
-  const card = all[id]
-  const run = card?.codex
-  if (!card || !run) return
-  const taken = new Set(Object.values(all).flatMap(c => c.id !== id && c.codex?.runDir ? [c.codex.runDir] : []))
-  const found: Partial<CodexRun> = { readAt: at }
-  const fields: Partial<AgentCard> = {}
-  const isRunning = card.status === 'running'
-  try {
-    let runDir = run.runDir
-    let requestId = run.runRequestId
-    if (!runDir) {
-      const f = await findRunDir($, run, card.startedAt, taken)
-      if (f) {
-        ({ dir: runDir, requestId } = f)
-        Object.assign(found, { runDir, runAt: f.at, runRequestId: requestId })
-      }
-    }
-    if (runDir) {
-      let receipt = await jsonAt($, `${runDir}/receipt.json`)
-      // A profile's fallback runs it once more, in a folder of its own: follow it.
-      // Once only, as the runner does: a failed fallback is the run's end.
-      if (isRunning && fallsBack(run) && !run.isFallback && isOver(receipt) && CODEX_FALLBACK_EXITS.includes(num(receipt?.exit_code))) {
-        const first = (receipt?.request ?? {}) as Record<string, unknown>
-        const next = await findRunDir($, run, run.runAt || card.startedAt, taken, { dir: runDir, requestId, request: first })
-        if (next) {
-          runDir = next.dir
-          Object.assign(found, {
-            runDir, runAt: next.at, runRequestId: next.requestId, pid: 0, rollout: '',
-            endSeenAt: 0, endCode: -1, endStatus: '', deadlineFrom: next.at, isFallback: true,
-          })
-          receipt = await jsonAt($, `${runDir}/receipt.json`)
-        }
-      }
-      const cur = { ...run, ...found }
-      const request = (receipt?.request ?? {}) as Record<string, unknown>
-      const model = firstKnown(receipt?.observed_model, receipt?.argv_model, request.model)
-      const effort = firstKnown(receipt?.observed_effort, receipt?.argv_effort, request.effort)
-      if (model) fields.model = model
-      if (effort) fields.effort = effort
-      found.jobType = str(request.job_type) || cur.jobType
-      found.repoId = str(request.repo_id) || cur.repoId
-      // The request names what the run works on, resolved, where the command
-      // may only have named variables.
-      const isReview = found.jobType === 'review'
-      const target = targetOf(str(request.checkout), isReview ? str(request.base_sha) : '', isReview ? str(request.head_sha) : '')
-      if (target) {
-        const [doing, asked] = verbOf(found.jobType)
-        fields.prompt = `${asked} ${target}`
-        if (isRunning) fields.doing = `${doing} ${target}`
-      }
-      if (!cur.pid) found.pid = num((await jsonAt($, `${runDir}/child-process.json`))?.pid)
-      if (isRunning) {
-        const usage = await logUsage($, { ...cur, ...found })
-        if (usage) {
-          found.rollout = usage.rollout
-          found.window = usage.window
-          if (usage.tokens) Object.assign(fields, { tokens: usage.tokens, outTokens: usage.outTokens, context: usage.context })
-        }
-        if (isOver(receipt) && !cur.endSeenAt) {
-          const code = receipt?.exit_code
-          Object.assign(found, { endSeenAt: at, endCode: typeof code === 'number' ? code : -1, endStatus: str(receipt?.terminal_status) })
-        }
-      } else if (num(receipt?.tokens)) {
-        fields.tokens = num(receipt?.tokens)
-      }
-    }
-    if (isRunning) {
-      const cur = { ...run, ...found }
-      const label = baseName(cur.runDir).match(RUN_DIR_RE)?.[7] ?? cur.label
-      const runsDir = cur.runDir.replace(/\/[^/]*$/, '')
-      ;[found.expectedMs, found.history] = typicalOf(await pastRuns($, at, runsDir), cur, label)
-    }
-  } catch {}
-  await edit($, id, c => {
-    // A slow read the run outlived drops its doing line, which would cover the
-    // end words; the read the end asked for runs next and has the final counts.
-    if (isRunning && c.status !== 'running') {
-      const { doing: _d, ...lasting } = fields
-      return { ...c, ...lasting, codex: { ...c.codex!, ...found } }
-    }
-    return { ...c, ...fields, codex: { ...c.codex!, ...found } }
-  })
-}
-
-// A run's card at its end, in words: the doing line ("Reviewing ...") is
-// cleared, since the card shows it first while set.
-function finishCodex(c: AgentCard, status: AgentCard['status'], words: string, at: number, code = -1): AgentCard {
-  return { ...c, status, endedAt: at, doing: '', said: words, saidAt: at, active: 0, idleSince: at, codex: { ...c.codex!, exitCode: code } }
-}
-
-// A run's card at its end, from the runner's exit code.
-function endCodex(c: AgentCard, code: number, at: number): AgentCard {
-  const [status, words] = ended(code, c.codex!.jobType)
-  return finishCodex(c, status, words, at, code)
-}
-
-// A run that did not finish is said out loud, not only drawn: a toast names it.
-async function tellEnd($: EngineInterface, id: string) {
-  const c = (await read($, agents))[id]
-  if (!c?.codex || c.status === 'done' || c.status === 'running') return
-  try {
-    await $.ui.toast(fit(`Codex: ${c.description} ${c.status === 'failed' ? 'failed' : 'stopped'}: ${c.said}`, 160))
-  } catch {}
-}
-
-// The call answered: a background run keeps running until its notification;
-// a foreground one ended, with the exit code its error text leads with.
-async function settleCodex($: EngineInterface, id: string, result: ToolCallResult | undefined, at: number) {
-  await edit($, id, c => {
-    if (!result || result.deny !== undefined) return finishCodex(c, 'stopped', 'not started', at)
-    const r = typeof result.result === 'object' && result.result ? result.result as Record<string, unknown> : {}
-    const taskId = str(r.backgroundTaskId) || str(r.taskId)
-    if (!result.isError && taskId) {
-      return { ...c, codex: { ...c.codex!, taskId, endsWithOwner: r.backgroundEndsWithFinalResponse === true } }
-    }
-    if (r.interrupted === true) return finishCodex(c, 'stopped', 'interrupted', at)
-    const code = str(result.text).match(/^Exit code (-?\d+)/)?.[1]
-    return endCodex(c, code === undefined ? (result.isError ? 1 : 0) : Number(code), at)
-  })
-  await readCodex($, id, at)
-  await tellEnd($, id)
-}
-
-// A background task's notification ends the Codex run it names: by its exit
-// code, or as stopped when it was killed.
-async function noteCodex($: EngineInterface, body: string, at: number) {
-  const note = parseNote(body)
-  if (!note) return
-  const all = await read($, agents)
-  for (const c of Object.values(all)) {
-    const run = c.codex
-    if (!run || c.status !== 'running') continue
-    const isIt = (note.taskId !== '' && run.taskId === note.taskId) || (note.toolUseId !== '' && c.id === `codex-${note.toolUseId}`)
-    if (!isIt) continue
-    await edit($, c.id, card => note.exitCode >= 0 ? endCodex(card, note.exitCode, at)
-      : note.status === 'ok' ? endCodex(card, 0, at)
-        : note.status === 'stopped' ? finishCodex(card, 'stopped', 'stopped before it finished', at)
-          : finishCodex(card, 'failed', 'failed, no exit code given', at))
-    await readCodex($, c.id, at)
-    await tellEnd($, c.id)
-  }
-}
-
-// A helper's final answer ends its runs that die with it.
-async function endOwnedCodex($: EngineInterface, owner: string, at: number) {
-  const ids = Object.values(await read($, agents))
-    .filter(c => c.codex?.owner === owner && c.codex.endsWithOwner && c.status === 'running')
-    .map(c => c.id)
-  for (const id of ids) {
-    await edit($, id, c => finishCodex(c, 'stopped', 'ended with its helper', at))
-    await tellEnd($, id)
-  }
-}
-
-// When a run's limit ends it. A profile with a fallback can run it twice, each
-// up to its limit, so until the card follows the fallback's own folder it has
-// twice the time; from there its limit counts from that start. The limit check,
-// the fail words, the bar and the card's time line all read this one answer.
-function deadlineOf(c: AgentCard): number {
-  const run = c.codex!
-  return (run.deadlineFrom || c.startedAt) + run.limitMs * (fallsBack(run) && !run.isFallback ? 2 : 1)
-}
-
-// Whether a fallback can run it a second time. A card saved before the field
-// was named hasFallback carries hasProfile instead, so a run live across an
-// update keeps its fallback.
-function fallsBack(run: CodexRun): boolean {
-  return run.hasFallback ?? (run as { hasProfile?: boolean }).hasProfile === true
-}
-
-// Whether a running run is well past its limit.
-function isPastLimit(c: AgentCard, t: number): boolean {
-  return t > deadlineOf(c) + CODEX_OVER_LIMIT_MS
-}
-
-// Every second, each running run: ended by its receipt when no notice came,
-// failed once well past its limit, and its files read again every CODEX_READ_MS.
-async function pollCodex($: EngineInterface, t: number) {
-  for (const seen of Object.values(await read($, agents))) {
-    if (!seen.codex || seen.status !== 'running') continue
-    let c = seen
-    // Past its limit, the files are read once more before anything is decided:
-    // its receipt may have just ended it, or a fallback just started. A read
-    // already under way is waited for, but not past CODEX_STUCK_READ_MS: then
-    // the card decides on what it already knows.
-    if (!c.codex!.endSeenAt && isPastLimit(c, t)) {
-      const since = reading.get(c.id)
-      if (since === undefined) {
-        await readCodex($, c.id, t)
-        const fresh = (await read($, agents))[c.id]
-        if (!fresh?.codex || fresh.status !== 'running') continue
-        c = fresh
-      } else if (t - since < CODEX_STUCK_READ_MS) {
-        continue
-      }
-    }
-    const run = c.codex!
-    // Past its limit an ended receipt is not waited on for a notice.
-    if (run.endSeenAt && (t - run.endSeenAt >= CODEX_RECEIPT_GRACE_MS || isPastLimit(c, t))) {
-      await edit($, c.id, card => run.endCode >= 0 ? endCodex(card, run.endCode, t)
-        : finishCodex(card, run.endStatus === 'interrupted' ? 'stopped' : 'failed', run.endStatus || 'ended', t))
-      await tellEnd($, c.id)
-    } else if (isPastLimit(c, t)) {
-      await edit($, c.id, card => finishCodex(card, 'failed', `no end ${span(t - card.startedAt)} after it started, past its ${span(deadlineOf(card) - card.startedAt)} limit`, t))
-      await tellEnd($, c.id)
-    } else if (t - run.readAt >= CODEX_READ_MS) {
-      await readCodex($, c.id, t)
-    }
-  }
-}
-
 // One redraw a second while anything runs, and through the band's grace after,
 // so the timers move and the band goes away; none when idle.
 async function tick($: EngineInterface) {
   // The same clock the start and end times come from, so tests can move it.
   const t = await $.clock.now()
   await update($, now, () => t)
-  await pollCodex($, t)
   const all = Object.values(await read($, agents))
   const isShellRunning = Object.values(await read($, shells)).some(r => r.status === 'running')
   if (!isBandShown(batchOf(all), t) && !isShellRunning && ticker) {
@@ -1867,38 +1045,9 @@ export const register: Register = (on, options) => {
     // A helper the pane does not know (one of an earlier conversation) gets no row.
     const known = await isKnown($, e.agentId)
     const fields = e as unknown as Record<string, unknown>
-    const call = known && e.tool === 'Bash' ? codexCallOf(str(fields.command)) : undefined
-    const isShell = !call && (e.tool === 'Bash' || e.tool === 'Monitor') && known
+    const isShell = (e.tool === 'Bash' || e.tool === 'Monitor') && known
     const id = e.tool_use_id || `${e.tool}-${at}-${Math.random().toString(36).slice(2, 8)}`
-    const codexId = `codex-${id}`
     await beginCall($, e, at)
-    if (call) {
-      const target = targetOf(call.repo, call.base, call.head)
-      const [doing, asked] = verbOf(call.jobType)
-      const out = await pathOf($, call.out, call.vars, call.cwd)
-      await update($, agents, all => ({
-        ...all,
-        [codexId]: {
-          ...blank(codexId, at),
-          description: fit(oneLine(str(fields.description)), 200) || `Codex ${call.label || 'run'}`,
-          type: 'codex',
-          model: call.model,
-          prompt: target ? `${asked} ${target}` : '',
-          doing: target ? `${doing} ${target}` : doing,
-          doingAt: at,
-          active: 1,
-          codex: {
-            label: call.label, out, limitMs: call.limitMs, requestId: call.requestId, base: call.base,
-            head: call.head, jobType: call.jobType, repoId: '', hasFallback: call.hasFallback,
-            owner: e.agentId ?? 'main', endsWithOwner: false, taskId: '', exitCode: -1,
-            runDir: '', runAt: 0, runRequestId: '', pid: 0, rollout: '', window: 0, readAt: 0,
-            endSeenAt: 0, endCode: -1, endStatus: '', expectedMs: 0, history: 0, deadlineFrom: at, isFallback: false,
-          },
-        },
-      }))
-      wake($)
-      if (showPane) void openPane($)
-    }
     if (isShell) {
       await startShell($, id, e, at)
       wake($)
@@ -1912,7 +1061,6 @@ export const register: Register = (on, options) => {
       const end = await $.clock.now()
       await endCallOn($, e, result, end, callEpoch)
       if (isShell) await settleShell($, id, result, end)
-      if (call) await settleCodex($, codexId, result, end)
     }
   })
 
@@ -1937,7 +1085,6 @@ export const register: Register = (on, options) => {
       const status = e.isAborted ? 'stopped' : e.reason === 'error' || e.reason === 'refusal' ? 'failed' : 'done'
       await edit($, e.agentId!, card => ({ ...card, status, endedAt: at, lastTool: '' }))
       await endOwnedShells($, e.agentId, at)
-      await endOwnedCodex($, e.agentId, at)
     }
     return next(e)
   })
@@ -1963,7 +1110,6 @@ export const register: Register = (on, options) => {
     }
     if (kind === 'task-notification') {
       await noteShells($, e.text, at)
-      await noteCodex($, e.text, at)
     }
     const result = await next(e)
     // Opened after the plugins beneath, so this is the newest pane of the first
@@ -1988,7 +1134,6 @@ export const register: Register = (on, options) => {
         .join('\n')
       const at = await $.clock.now()
       await noteShells($, body, at)
-      await noteCodex($, body, at)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -2091,19 +1236,10 @@ export const register: Register = (on, options) => {
     const card = (c: AgentCard) => {
       const color = hatOf(c.type, c.description).color
       const elapsed = (c.endedAt || t) - c.startedAt
-      const ctxWindow = c.codex?.window || window
+      const ctxWindow = window
       const pct = c.context ? Math.max(1, Math.round((100 * c.context) / ctxWindow)) : 0
-      // A Codex run is billed by its own plan, so no Claude-priced cost, and it
-      // makes no Claude tool or model calls; its limit is what it counts down to.
-      const contextLine = c.codex
-        ? `Context ${short(c.context)} (${pct}% of ${short(ctxWindow)})`
-        : `Context ${short(c.context)} (${pct}% of ${short(window)}) · cost ${money(c.cost)}`
-      const timeLine = c.codex
-        // On a narrow pane only the count of past runs is cut.
-        ? c.codex.expectedMs
-          ? `Time ${clock(elapsed)} · usual ${clock(c.codex.expectedMs)} · limit ${clock(deadlineOf(c) - c.startedAt)} · ${plural(c.codex.history, 'past run')}`
-          : `Time ${clock(elapsed)} · limit ${clock(deadlineOf(c) - c.startedAt)}`
-        : `Time ${clock(elapsed)} · ${plural(c.tools, 'tool call')} · ${plural(c.steps, 'model call')}`
+      const contextLine = `Context ${short(c.context)} (${pct}% of ${short(window)}) · cost ${money(c.cost)}`
+      const timeLine = `Time ${clock(elapsed)} · ${plural(c.tools, 'tool call')} · ${plural(c.steps, 'model call')}`
       const mark = c.status === 'done' ? '✓' : c.status === 'failed' ? '✗' : c.status === 'stopped' ? '■' : '…'
       const markColor = c.status === 'done' ? 'success' : c.status === 'running' ? color : 'error'
       const p = progressOf(c, all, t)

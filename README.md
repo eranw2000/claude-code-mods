@@ -10,7 +10,6 @@ Six mods for Claude Code that draw six live side panes (Agents, Thread, Files, U
     The map is generated from the mod's own sprite table in `agents-panel/hooks/register.tsx`.
   - A progress bar for the current batch of helpers at the top of the pane: tasks done, percent and time left. It can also be drawn above the prompt.
   - What the main loop is doing, and every shell command of the session, with background commands kept until they report back.
-  - A card for each Codex run started through `codex_delegate.py` (from [claude-release-workflow](https://github.com/eranw2000/claude-release-workflow)): what it reviews, its model and effort, live tokens from its session log, time against its limit or against how long similar past runs took, and its end in words (finished, timed out, refused, and so on).
   - A Checklist tab beside it: the session's own task list, the steps Claude makes with its task tools, under their headings, with a Done, Now and You line at the bottom. A step whose `metadata` carries any `owner` is listed under You, as a step only you can do.
   - `/agents-panel` opens the pane.
 - **`thread-panel`**: a live Thread pane, your conversation at a glance.
@@ -99,7 +98,7 @@ Each mod has switches in `/config`:
 
 ## What the mods run
 
-The Codex card reads a run's own files (`.codex-runs/<run>/request.json`, `receipt.json` and `child-process.json` beside the run's `--out` file) and uses four read-only programs on macOS: `find`, `printenv`, `lsof` and `tail`. The Files pane asks `git` whether a file is committed. The Thread pane runs no programs. The Usage pane runs no programs either: it reads your email and plan from `.claude.json` in your home folder (or in `CLAUDE_CONFIG_DIR`, when that is set) once a minute and at each turn, keeps only those two values, and shows them only in the pane. The Ask&Act pane runs no programs of its own. A question goes to the model with no tools. A line sent with **Do it** or `!` starts a background helper with the session's tools, which can run commands and change files, under your permission rules and hooks. Apart from what you ask that helper to do, none of the mods writes files or changes anything in your repositories. The Viewer reads the file you open, asks `printenv` for your home folder once per session, and runs `open` when you press **Open in browser** (`xdg-open` on Linux, `start` on Windows).
+The Agents pane runs no programs. The Files pane asks `git` whether a file is committed. The Thread pane runs no programs. The Usage pane runs no programs either: it reads your email and plan from `.claude.json` in your home folder (or in `CLAUDE_CONFIG_DIR`, when that is set) once a minute and at each turn, keeps only those two values, and shows them only in the pane. The Ask&Act pane runs no programs of its own. A question goes to the model with no tools. A line sent with **Do it** or `!` starts a background helper with the session's tools, which can run commands and change files, under your permission rules and hooks. Apart from what you ask that helper to do, none of the mods writes files or changes anything in your repositories. The Viewer reads the file you open, asks `printenv` for your home folder once per session, and runs `open` when you press **Open in browser** (`xdg-open` on Linux, `start` on Windows).
 
 ## License
 
